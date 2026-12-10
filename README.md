@@ -5,9 +5,9 @@
 
 ## Recommended documented version
 
-**[Run MISSY 2026.11.05.reviewfix1](https://mihaiionitabio-alt.github.io/zpcrweb/?v=2026.11.05.reviewfix1)**
+**[Open the live MISSY website](https://mihaiionitabio-alt.github.io/zpcrweb/)**
 
-This maintenance release corrects internal-control target baselines, flag-only outcome handling and repeatable SVG exports. [Changes and test scope](review-fixes/README.md).
+The live application is version `2026.12.10.minimal2`. The earlier maintenance release corrected internal-control target baselines, flag-only outcome handling and repeatable SVG exports. [Changes and test scope](review-fixes/README.md).
 
 **[Read the SourceForge wiki](https://sourceforge.net/p/zpcrweb/wiki/Home/)**
 

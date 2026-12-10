@@ -1,12 +1,13 @@
 <!doctype html>
 <meta charset="utf-8">
-<meta name="missy-publication-version" content="2026.11.05.reviewfix1">
+<meta http-equiv="Content-Security-Policy" content="base-uri 'none'; object-src 'none'; connect-src 'self'; frame-src 'self' blob:">
+<meta name="missy-publication-version" content="2026.12.10.minimal2">
 <link rel="icon" href="data:,">
 <title>Missy, RUO - A single-file offline HTML page for .ixo, .eds/.edt, .rdml, .zpcr and .pcrd experiment runs</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="description" content="Offline reader for Roche LightCycler 480 .ixo and Applied Biosystems QuantStudio 3/5 .eds files: traceable stored values, container integrity checks, open qPCR exports, graphs, quality review, forensic log and JSON-LD metadata.">
 <meta name="application-name" content="qPCR raw values, quality-control and forensic export tool">
-<meta name="software-version" content="2026.10.25.demopanel5s1">
+<meta name="software-version" content="2026.12.10.minimal2">
 
 
 <!-- Kept ES5-compatible so IE can explain why the application cannot start. -->
@@ -3112,11 +3113,23 @@ function sha256Hex(bytes){
   }
   return [...H].map(v=>v.toString(16).padStart(8,"0")).join("");
 }
-async function inflate(bytes,format){
+async function inflate(bytes,format,limit){
   if(typeof DecompressionStream!=="function")
     throw new Error("This browser does not support DecompressionStream. Open the page in a current Chrome, Edge, Firefox or Safari release.");
-  return new Uint8Array(await new Response(new Blob([bytes]).stream()
-    .pipeThrough(new DecompressionStream(format))).arrayBuffer());
+  const stream=new Blob([bytes]).stream().pipeThrough(new DecompressionStream(format));
+  if(limit==null)return new Uint8Array(await new Response(stream).arrayBuffer());
+  const reader=stream.getReader(),parts=[];let total=0;
+  try{
+    while(true){
+      const {done,value}=await reader.read();if(done)break;
+      total+=value.byteLength;
+      if(total>limit){await reader.cancel();throw Error("ZIP expanded member exceeds declared size");}
+      parts.push(value);
+    }
+  }finally{reader.releaseLock();}
+  const out=new Uint8Array(total);let offset=0;
+  for(const part of parts){out.set(part,offset);offset+=part.length;}
+  return out;
 }
 
 async function readZipFiltered(ab,archive,filter=/\.ixo$/i){
@@ -3134,10 +3147,11 @@ async function readZipFiltered(ab,archive,filter=/\.ixo$/i){
     if(usize>512*1024*1024||csize>u8.length)throw Error("ZIP member size limit");
     if(filter&&!filter.test(name))continue;
     const lnLen=dv.getUint16(lho+26,true),leLen=dv.getUint16(lho+28,true),start=lho+30+lnLen+leLen;
+    if(start+csize>eocd||dv.getUint32(lho,true)!==0x04034b50)throw Error("ZIP member bounds");
     const comp=u8.subarray(start,start+csize);
     let data;
     if(method===0)data=comp.slice();
-    else if(method===8)data=await inflate(comp,"deflate-raw");
+    else if(method===8)data=await inflate(comp,"deflate-raw",usize);
     else throw new Error(`ZIP entry ${name} uses unsupported compression method ${method}`);
     if(data.length!==usize)throw new Error(`ZIP entry ${name} size mismatch`);
     const actual=crc32(data);
@@ -4187,10 +4201,103 @@ const FLAGS={
   ROXLOW:["ROXLOW","Low passive reference signal",0],
   ROXDROP:["ROXDROP","Passive reference signal drop",0]
 };
-const flagName=code=>FLAGS[code]?FLAGS[code][0]:code;
+const flagName=(code,instrument)=>instrument==="sds7500fast"&&code==="HRN"?"NOISE":(FLAGS[code]?FLAGS[code][0]:code);
 
 /* ---------- .eds parser ---------- */
 const P="apldbio/sds/";
+/* Read the counted arrays of a legacy 7500 post-ROI record. Only passive
+   serialization records are supported; no Java classes or methods are loaded. */
+function legacyPostRoi(bytes,wellCount){
+  const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+  const names=new TextDecoder(),references=[];
+  let offset=0;
+  function take(n){
+    if(n<0||offset+n>bytes.byteLength)throw Error("Truncated legacy post-ROI record.");
+    const start=offset;offset+=n;return start;
+  }
+  const u8=()=>view.getUint8(take(1)),u16=()=>view.getUint16(take(2)),i32=()=>view.getInt32(take(4));
+  function utf(){const n=u16(),i=take(n);return names.decode(bytes.subarray(i,i+n));}
+  function remember(v){
+    if(references.length>=1000000)throw Error("Legacy post-ROI reference limit exceeded.");
+    references.push(v);return v;
+  }
+  function value(kind,depth){
+    switch(kind){
+      case "Z":return u8()!==0;
+      case "B":return view.getInt8(take(1));
+      case "C":return u16();
+      case "S":return view.getInt16(take(2));
+      case "I":return i32();
+      case "J":return view.getBigInt64(take(8)).toString(10); // Preserve signed 64-bit metadata exactly in JSON.
+      case "F":return view.getFloat32(take(4));
+      case "D":return view.getFloat64(take(8));
+      case "[":case "L":return record(depth+1);
+      default:throw Error("Unsupported legacy post-ROI field type.");
+    }
+  }
+  function record(depth){
+    if(depth>32)throw Error("Legacy post-ROI nesting limit exceeded.");
+    const tag=u8();
+    if(tag===0x70)return null;
+    if(tag===0x71){
+      const id=i32()-0x7e0000;
+      if(id<0||id>=references.length)throw Error("Invalid legacy post-ROI reference.");
+      return references[id];
+    }
+    if(tag===0x74)return remember(utf());
+    if(tag===0x72){
+      const name=utf();take(8);
+      const desc=remember({name,fields:[]});
+      const flags=u8();
+      if(flags!==2&&flags!==0x12)throw Error("Unsupported legacy post-ROI serialization flags.");
+      const count=u16();
+      if(count>256)throw Error("Invalid legacy post-ROI class fields.");
+      for(let i=0;i<count;i++){
+        const type=String.fromCharCode(u8()),field=utf();
+        if(type==="["||type==="L")record(depth+1);
+        desc.fields.push([type,field]);
+      }
+      if(u8()!==0x78)throw Error("Unsupported legacy post-ROI annotations.");
+      desc.parent=record(depth+1);
+      return desc;
+    }
+    if(tag===0x7e){
+      const desc=record(depth+1);
+      const entry=remember({enumType:desc.name});
+      entry.name=record(depth+1);
+      if(typeof entry.name!=="string")throw Error("Invalid legacy post-ROI enumeration.");
+      return entry;
+    }
+    if(tag===0x75){
+      const desc=record(depth+1),n=i32();
+      if(!desc?.name.startsWith("[")||n<0||n>1000000)throw Error("Invalid legacy post-ROI array.");
+      const data=remember([]);
+      for(let i=0;i<n;i++)data.push(value(desc.name[1],depth));
+      return data;
+    }
+    if(tag===0x73){
+      const desc=record(depth+1);
+      if(desc?.name!=="com.apldbio.sds.platform.algorithms.multicomponent.MulticomponentData")throw Error("Unsupported legacy post-ROI object type.");
+      const result=remember(Object.create(null)),lineage=[];
+      for(let c=desc;c;c=c.parent){
+        if(!Array.isArray(c.fields)||lineage.includes(c)||lineage.length>=32)throw Error("Invalid legacy post-ROI class hierarchy.");
+        lineage.push(c);
+      }
+      for(const c of lineage.reverse())for(const [type,field] of c.fields)result[field]=value(type,depth);
+      return result;
+    }
+    throw Error("Unsupported legacy post-ROI record type.");
+  }
+  if(u16()!==0xaced||u16()!==5)throw Error("Unknown post-ROI serialization format.");
+  const data=record(0),table=data?.mSubtractedRawData;
+  if(offset!==bytes.byteLength||!Array.isArray(table)||table.length!==wellCount)throw Error("Unrecognised legacy post-ROI dimensions.");
+  const cycles=table[0]?.length,filters=table[0]?.[0]?.length;
+  if(!cycles||!filters||filters>64||cycles*filters*wellCount>8000000)throw Error("Invalid legacy optical matrix dimensions.");
+  for(const well of table){
+    if(well?.length!==cycles||well.some(row=>row?.length!==filters||!row.every(Number.isFinite)))throw Error("Irregular legacy optical matrix.");
+  }
+  return data;
+}
 async function parseEds(name,bytes){
   const buf=bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength);
   const run={file:name,size:bytes.length,warnings:[]};
@@ -4202,8 +4309,15 @@ async function parseEds(name,bytes){
 
   /* integrity: CRC of every entry + Tamper MD5 over all other entries in archive order */
   const md5=MD5();let tamperEntry=null;
-  for(const en of zip.entries){if(en.dir)continue;const d=await zip.get(en.name);
-    if(/extensions\/Tamper$/.test(en.name)){tamperEntry=d;continue}md5.update(d)}
+  const members=zip.entries.filter(en=>!en.dir);
+  for(let offset=0;offset<members.length;offset+=16){
+    const batch=members.slice(offset,offset+16);
+    const decoded=await Promise.all(batch.map(en=>zip.get(en.name)));
+    for(let i=0;i<batch.length;i++){
+      if(/extensions\/Tamper$/.test(batch[i].name)){tamperEntry=decoded[i];continue;}
+      md5.update(decoded[i]);
+    }
+  }
   run.crcOk=zip.entries.filter(e=>!e.dir).every(e=>e.crcOk);
   run.crcBad=zip.entries.filter(e=>!e.dir&&!e.crcOk).map(e=>e.name);
   /* The software writes each digest byte with Integer.toHexString, i.e. without a leading zero
@@ -4294,6 +4408,28 @@ async function parseEds(name,bytes){
     run.mc.dyes=[...all];
   }
 
+  // Older 7500 Fast files store deconvolved signals as zero-based point records.
+  // Some records follow repeated well/point/MSE triples on the same line.
+  if(!mc){
+    const legacy=await text("multicomponent_data.txt");
+    if(legacy&&legacy.includes("WELL\tCYCLE\tDYE LIST\tMSE\tSIGNAL DATA\tPURE_DYE_DATA")){
+      const dyes=new Set();
+      for(const line of legacy.split(/\r?\n/)){
+        const fields=line.split("\t");
+        if(fields.length<6)continue;
+        const [wi,point,dye,,value]=fields.slice(-6);
+        if(!/^\d+$/.test(wi)||!/^\d+$/.test(point)||!dye||Number.isFinite(Number(dye))||!value.trim())continue;
+        if(!plate.wells[+wi]||(+point+1)*plate.wells.length>1000000||!Number.isFinite(Number(value)))throw Error("Invalid legacy multicomponent coordinate or signal.");
+        const signals=run.mc.signal[+wi]??=Object.create(null);
+        const trace=signals[dye]??=[];
+        if(trace[+point]!==undefined)throw Error("Duplicate legacy multicomponent measurement.");
+        trace[+point]=Number(value);dyes.add(dye);
+        run.mc.cycles=Math.max(run.mc.cycles,+point+1);
+      }
+      run.mc.dyes=[...dyes];
+    }
+  }
+
   /* filterdata.xml (raw, not normalised) */
   const fd=await get("filterdata.xml");run.raw={sets:[],data:{},cycles:0};
   if(fd){const D=xml(fd).documentElement;
@@ -4307,14 +4443,31 @@ async function parseEds(name,bytes){
     run.raw.sets.sort();
   }
 
+  if(!fd){
+    const post=await get("post-roi.dat");
+    if(post){
+      try{
+        const data=legacyPostRoi(post,plate.wells.length),v=data.mSubtractedRawData;
+        run.postRoi=data;
+        const filters=v[0][0].length;
+        run.raw.sets=Array.from({length:filters},(_,i)=>String(i+1));
+        run.raw.cycles=v[0].length;
+        for(let i=0;i<filters;i++){
+          run.raw.data[run.raw.sets[i]]=Array.from({length:run.raw.cycles},(_,c)=>v.map(w=>w[c][i]));
+        }
+        run.raw.source="post-roi.dat/mSubtractedRawData";
+      }catch(error){run.warnings.push("Legacy post-ROI signals unavailable: "+error.message);}
+    }
+  }
   /* analysis_result.txt */
   const ar=await text("analysis_result.txt");run.results=[];run.meltResults=[];run.stdCurves={};
   const series=f=>{const a=f.slice(1);while(a.length&&a[a.length-1].trim()==='')a.pop();return a;};
+  const meltPeaks=value=>String(value??"").split(",").map(num).filter(Number.isFinite);
   if(ar){let cur=null;const lines=ar.split(/\r\n|\n|\r/).filter(l=>l.trim()!==''),hi=lines.findIndex(l=>/^Well\t/.test(l));run.resultHeader=(lines[hi]||"").split("\t").map(x=>x.trim());
     const isMelt=run.resultHeader.includes('Tm')&&!run.resultHeader.includes('Ct');
     for(const line of lines.slice(hi+1)){if(!line)continue;const f=line.split("\t");
       if(/^\d+$/.test(f[0])){cur={f,well:+f[0],sample:f[1],target:f[2],task:f[3],ct:isMelt?null:num(f[4]),ctMean:isMelt?null:num(f[5]),ctSd:isMelt?null:num(f[6]),dct:isMelt?null:num(f[7]),
-          qty:isMelt?null:num(f[8]),qtyMean:isMelt?null:num(f[9]),qtySd:isMelt?null:num(f[10]),amp:isMelt?'':f[11]??"",conf:isMelt?null:num(f[12]),rn:[],drn:[],temperatures:[],derivativeTemperatures:[],tm:isMelt?num(f[4]):null};(isMelt?run.meltResults:run.results).push(cur)}
+          qty:isMelt?null:num(f[8]),qtyMean:isMelt?null:num(f[9]),qtySd:isMelt?null:num(f[10]),amp:isMelt?'':f[11]??"",conf:isMelt?null:num(f[12]),rn:[],drn:[],temperatures:[],derivativeTemperatures:[],tms:isMelt?meltPeaks(f[4]):[],tm:isMelt?num(f[4]):null};(isMelt?run.meltResults:run.results).push(cur)}
       else if(!cur)continue;
       else if(f[0]==="Rn values"){cur.rnS=series(f);cur.rn=cur.rnS.map(num);}
       else if(f[0]==="Delta Rn values"){cur.drnS=series(f);cur.drn=cur.drnS.map(num);}
@@ -4333,7 +4486,7 @@ async function parseEds(name,bytes){
   for(const filename of ['meltcuve_result.txt','meltcurve_result.txt']){
     const mt=await text(filename);if(!mt)continue;let cur=null;
     for(const line of mt.split(/\r\n|\n|\r/)){const f=line.split('\t');
-      if(/^\d+$/.test(f[0])){cur={well:+f[0],sample:f[1],target:f[2],task:f[3],tm:num(f[4]),rn:[],drn:[],temperatures:[],derivativeTemperatures:[],source:filename};run.meltResults.push(cur);}
+      if(/^\d+$/.test(f[0])){cur={well:+f[0],sample:f[1],target:f[2],task:f[3],tms:meltPeaks(f[4]),tm:num(f[4]),rn:[],drn:[],temperatures:[],derivativeTemperatures:[],source:filename};run.meltResults.push(cur);}
       else if(cur){const key={'Rn values':'rn','Delta Rn values':'drn','Sample Temperatures':'temperatures','Delta Rn Sample Temperatures':'derivativeTemperatures'}[f[0]];if(key)cur[key]=series(f).map(num);}
     }
   }
@@ -4359,7 +4512,7 @@ async function parseEds(name,bytes){
     r.mappingEvidence={resultSample:r.sample,plateSample:w?.sample||'',target:r.target,plateTargetAssigned:!!t};
     if(w?.sample&&r.sample&&w.sample!==r.sample)run.warnings.push('Stored result sample and plate setup sample differ at '+r.pos+' / '+r.target+'; both original values retained.');
     if(!t)run.warnings.push('Stored result target has no matching plate task at '+r.pos+' / '+r.target+'; reporter is not inferred.');
-    r.flags=w?w.flags.filter(f=>f.target===r.target).map(f=>f.code):[];r.omit=w?w.omit:false;
+    r.flags=w?w.flags.filter(f=>!f.target||f.target===r.target).map(f=>f.code):[];r.omit=w?w.omit:false;
     r.undetermined=r.ct==null||(ampCycleLimit>0&&(r.ct>ampCycleLimit||(r.ct===ampCycleLimit&&String(r.amp).trim()!=='1')));
     const ds=A.detectors[r.target]||A.defaults;r.threshold=ds?ds.threshold:null;
     const ws=A.wells[`${r.well}|${r.target}`];r.baseline=ws?{auto:ds?ds.autoBaseline:ws.autoBaseline,start:ws.bStart,stop:ws.bStop}:(ds?{auto:ds.autoBaseline,start:ds.bStart,stop:ds.bStop}:null);
@@ -4386,6 +4539,43 @@ async function parseEds(name,bytes){
 
   /* messages.log */
   const log=await text("messages.log");run.log=log?parseLog(log):null;
+  const tempFile=await text("logs/temperature.log");
+  if(tempFile){
+    const lines=tempFile.trimEnd().split(/\r?\n/),cols=lines.shift().split("\t");
+    const keys=["Timestamp","Sample","Block","Cover"],index=keys.map(k=>cols.indexOf(k));
+    if(index.every(i=>i>=0)){
+      run.temperatureLog=lines.filter(Boolean).map(line=>{
+        const cells=line.split("\t");
+        const values=index.map(i=>cells[i]?.trim()?Number(cells[i]):null);
+        if(!Number.isSafeInteger(values[0])||values.some(v=>v!==null&&!Number.isFinite(v)))throw Error("Invalid EDS temperature log record.");
+        return {ms:values[0],sample:values[1],block:values[2],cover:values[3]};
+      });
+      run.log??=parseLog("");
+      if(!run.log.temps.length)run.log.temps=run.temperatureLog.map(v=>[v.ms,v.sample,v.cover,null,null,v.block]);
+    }else run.warnings.push("Unrecognised EDS temperature log columns.");
+  }
+  const imageFile=await text("images/temperatures.txt");
+  if(imageFile){
+    run.imageTemperatures=[];
+    const seen=new Set();
+    for(const line of imageFile.split(/\r?\n/)){
+      if(!line||line.startsWith("#"))continue;
+      const m=line.match(/^(\d+)=(.*)$/);
+      if(!m)throw Error("Invalid EDS image temperature record.");
+      const index=Number(m[1]),values=m[2].split(",").map(v=>v.trim()?Number(v):null);
+      if(!Number.isSafeInteger(index)||seen.has(index)||values.length!==plate.wells.length||values.some(v=>v!==null&&!Number.isFinite(v)))throw Error("Invalid EDS image temperature coordinates.");
+      run.imageTemperatures.push({index,values});seen.add(index);
+    }
+  }
+  if(log){
+    run.log.legacyEvents=[];
+    for(const line of log.split(/\r?\n/)){
+      const m=line.match(/^<RunLogEvent\s+([^>]+)>([\s\S]*)<\/RunLogEvent>\s*$/);
+      if(!m)continue;
+      const attrs=Object.fromEntries(Array.from(m[1].matchAll(/(\w+)=(?:"([^"]*)"|([^\s]+))/g),v=>[v[1],v[2]??v[3]]));
+      run.log.legacyEvents.push({datetime:attrs.datetime??"",severity:attrs.severity??"",source:attrs.source??"",id:attrs.id??"",message:m[2]});
+    }
+  }
   /* control-chart extraction (functions live in the page; the raw text is not kept) */
   run.ccLog=(log&&typeof ccQsLog==="function")?ccQsLog(log):null;
   const mf=await text("instrumentdata.mf");run.ccMf=(mf&&typeof ccParseJavaDate==="function")?ccParseJavaDate(mf.split(/\r?\n/)[0]):NaN;
@@ -4412,6 +4602,10 @@ async function parseEds(name,bytes){
   run.id=`${run.file}#${run.sha256.slice(0,8)}`;
   run.sampleSet=[...new Set([...run.results,...run.meltResults].filter(r=>r.sample).map(r=>r.sample))];
   run.targets=[...new Set([...run.results,...run.meltResults].map(r=>r.target))];
+  if(run.isTemplate){
+    run.sampleSet=[...new Set(plate.wells.map(w=>w.sample).filter(Boolean))];
+    run.targets=[...new Set(plate.wells.flatMap(w=>w.tasks.map(t=>t.target)).filter(Boolean))];
+  }
   return run;
 }
 
@@ -4567,9 +4761,13 @@ function qsTables(r,opt){
     sheets.push({name:"BioGroup Analysis Result",cols:["Biogroup Name",...cols.slice(1)],rows:[],tail:[...tail,["Reference Biogroup Name","null"]]});
   }
   /* Results */
-  const flagIds=Object.values(FLAGS).map(f=>f[0]);
+  const flagLabel=code=>flagName(code,r.exp.instrumentTypeId);
+  const flagIds=[...new Set([...Object.keys(FLAGS),...W.flatMap(w=>w.flags.map(f=>f.code))].map(flagLabel))];
   const resCols=qsCols(r,"analysis_result",isRq?QS_DEFAULT_COLS.analysis_result_rq:QS_DEFAULT_COLS.analysis_result_std);
-  if(r.meltResults?.length&&!resCols.includes('Tm1'))resCols.push('Tm1');
+  if(r.exp.instrumentTypeId==="sds7500fast"){
+    for(const id of new Set(W.flatMap(w=>w.flags.map(f=>flagLabel(f.code)))))if(!resCols.includes(id))resCols.push(id);
+  }
+  for(const x of r.meltResults||[])x.tms.forEach((v,i)=>{const label='Tm'+(i+1);if(!resCols.includes(label))resCols.push(label);});
   const order=[];W.forEach(w=>w.tasks.forEach(t=>{const x=r.results.find(y=>y.well===w.i&&y.target===t.target);if(x)order.push(x);}));
   r.results.forEach(x=>{if(!order.includes(x))order.push(x);});
   const resRows=order.map(x=>{
@@ -4584,15 +4782,21 @@ function qsTables(r,opt){
       "Automatic Ct Threshold":String(!!ds.autoCt),"Ct Threshold":ds.threshold??null,
       "Automatic Baseline":String(!!ds.autoBaseline),"Baseline Start":x.baseline?x.baseline.start:null,"Baseline End":x.baseline?x.baseline.stop:null,
       "Amp Status":x.ampLabel,"Comments":w.comment||"","Cq Conf":x.conf,"Tm1":null,"Tm2":null,"Tm3":null};
-    flagIds.forEach(id=>o[id]=x.flags.some(c=>flagName(c)===id)?"Y":"N");
+    flagIds.forEach(id=>o[id]=x.flags.some(c=>flagLabel(c)===id)?"Y":"N");
     return o;
   });
   for(const x of r.meltResults||[]){let row=resRows.find(o=>o.Well===x.well+1&&o['Target Name']===x.target);
-    if(!row){const w=W[x.well]||{},task=taskOf(x);row={'Well':x.well+1,'Well Position':x.pos,'Omit':String(!!x.omit),'Sample Name':nm(x.sample),'Target Name':x.target,'Task':task.task||'','Reporter':x.reporter,'Quencher':task.quencher||'','CT':null,'Ct Mean':null,'Ct SD':null};resRows.push(row);}row.Tm1=x.tm;
+    if(!row){const w=W[x.well]||{},task=taskOf(x);row={'Well':x.well+1,'Well Position':x.pos,'Omit':String(!!x.omit),'Sample Name':nm(x.sample),'Target Name':x.target,'Task':task.task||'','Reporter':x.reporter,'Quencher':task.quencher||'','CT':null,'Ct Mean':null,'Ct SD':null};resRows.push(row);}x.tms.forEach((v,i)=>{row["Tm"+(i+1)]=v;});
   }
   if(r.meltResults?.length){const rows=[];for(const x of r.meltResults)for(let i=0;i<Math.max(x.temperatures.length,x.derivativeTemperatures.length);i++)rows.push({'Well':x.well+1,'Well Position':x.pos,'Target Name':x.target,'Reading':i+1,'Temperature':x.temperatures[i]??null,'Fluorescence':x.rn[i]??null,'Derivative Temperature':x.derivativeTemperatures[i]??null,'Derivative':x.drn[i]??null});sheets.push({name:'Melt Curve Raw Data',cols:['Well','Well Position','Target Name','Reading','Temperature','Fluorescence','Derivative Temperature','Derivative'],rows});}
   sheets.push({name:"Results",cols:resCols,rows:resRows,tail:isRq?[["Analysis Type",A.ddct.Multiplex==="true"?"Multiplex":"Singleplex"],
     ["Endogenous Control",A.ddct.EndogenousControl||""],["RQ Min/Max Confidence Level",A.ddct.RQConfidence||""],["Reference Sample",A.ddct.Calibrator||""]]:null});
+  if(r.temperatureLog?.length)sheets.push({name:"Recorded temperatures",cols:["Timestamp (Unix ms)","Sample (°C)","Block (°C)","Cover (°C)"],rows:r.temperatureLog.map(v=>({"Timestamp (Unix ms)":v.ms,"Sample (°C)":v.sample,"Block (°C)":v.block,"Cover (°C)":v.cover}))});
+  if(r.imageTemperatures?.length){
+    const labels=W.map(w=>w.pos+" (°C)");
+    sheets.push({name:"Image temperatures",cols:["Image index",...labels],rows:r.imageTemperatures.map(({index,values})=>Object.fromEntries([["Image index",index],...labels.map((k,i)=>[k,values[i]])]))});
+  }
+  if(r.log?.legacyEvents?.length)sheets.push({name:"Instrument events",cols:["datetime","severity","source","id","message"],rows:r.log.legacyEvents});
   sheets.push({name:"Reagent Information",cols:QS_DEFAULT_COLS.reagent_information,
     rows:(r.exp.reagents.length?r.exp.reagents:[{}]).map(g=>({"Reagent Type":g.type||"","Reagent Name":g.name||"","Reagent Part Number":g.part||"",
       "Reagent Lot Number":g.lot||"","Reagent Expiration Date":g.expiration||""}))});
@@ -4708,7 +4912,7 @@ async function decodeEds(source){
       instrType:task.task||"",instrRole:QS_TASK_ROLE[task.task]||"",givenConc:task.quantity,
       targetName:x.target,targetType:ec?(x.target===ec?"dtReference":"dtTarget"):"",
       replicateOf:undefined,subsetsOfWell:[],IsIncluded:x.omit?"0":"1",manual:"",
-      warnCodes:x.flags.map(EDS.flagName).join(" "),
+      warnCodes:x.flags.map(code=>EDS.flagName(code,p.exp.instrumentTypeId)).join(" "),
       warnDesc:x.flags.map(f=>(EDS.FLAGS[f]||[])[1]||f).join("; "),
       CpRaw:x.undetermined?null:x.ct,Cp:x.undetermined?null:x.ct,
       callCode:amp.code,call:amp.call,curve:x.rn&&x.rn.length?x.rn:null,
@@ -4720,7 +4924,7 @@ async function decodeEds(source){
     });
   });
   const tmWells=(p.meltResults||[]).filter(x=>x.sample||p.plate.wells[x.well]?.tasks.some(t=>t.target===x.target)).map(x=>{
-    const task=p.plate.wells[x.well]?.tasks.find(t=>t.target===x.target)||{},ci=dyeIdx(x.reporter),tms=Number.isFinite(x.tm)?[x.tm]:[];
+    const task=p.plate.wells[x.well]?.tasks.find(t=>t.target===x.target)||{},ci=dyeIdx(x.reporter),tms=x.tms|| (Number.isFinite(x.tm)?[x.tm]:[]);
     return {kind:'tm',well:posToWell(x.well,cols),pos:x.well,row:Math.floor(x.well/cols),col:x.well%cols,sample:x.sample,target:x.target,targetName:x.target,
       analysis:'Melt curve — '+x.target,analysisUid:'eds:melt:'+x.target,analysisKind:'tm',channel:ci,filterName:x.reporter,filterComb:QS_DYE_FILTER[String(x.reporter).toUpperCase()]||'',
       instrType:task.task||'',instrRole:QS_TASK_ROLE[task.task]||'',IsIncluded:x.omit?'0':'1',tms,nPeaks:tms.length,areas:[],heights:[],widths:[],shoulders:[],
@@ -4740,7 +4944,7 @@ async function decodeEds(source){
       targetCp:(mt.eds||{}).ctMean??null,targetCpSD:(mt.eds||{}).ctSd??null,
       refCp:(mr.eds||{}).ctMean??null,refCpSD:(mr.eds||{}).ctSd??null,
       concRatio:null,concRatioSD:null,normRatio:s.rq,normRatioSD:null,
-      rqMin:s.rqMin,rqMax:s.rqMax,dctMean:s.mean,dctMedian:s.median,dctSd:s.sd,dctSe:s.se,ddct:s.ddct,n:s.df!=null?s.df+1:"",
+      rqMin:s.rqMin,rqMax:s.rqMax,dctMean:s.mean,dctMedian:s.median,dctSd:s.sd,dctSe:s.se,ddct:s.ddct,n:"",degreesOfFreedom:s.df,
       targetCall:"",refCall:"",concStat:"",normStat:"",hasConcError:false,hasNormError:false,externalCurve:false,
       correction:"",multiplication:"",coveredPairings:""};
   });
@@ -5057,9 +5261,10 @@ function withExportNames(fn){
   try{return fn();}finally{RUNS=keep;}
 }
 function rqRows(){
+  const includeDf=RUNS.some(r=>(r.rqResults||[]).some(q=>q.degreesOfFreedom!=null&&ssIncluded(r,q)));
   return RUNS.flatMap(r=>(r.rqResults||[]).filter(q=>ssIncluded(r,q)).map(q=>({experiment:runName(r),platform:r.platform||"LightCycler 480",
     sample:q.sample,target:q.target||q.targetTargetName,reference:q.referenceName,calibrator:q.isCalibrator?"yes":"",
-    n:q.n??"",target_cq_mean:q.targetCp??"",target_cq_sd:q.targetCpSD??"",reference_cq_mean:q.refCp??"",reference_cq_sd:q.refCpSD??"",
+    n:q.n??"",...(includeDf?{degrees_of_freedom:q.degreesOfFreedom??""}:{}),target_cq_mean:q.targetCp??"",target_cq_sd:q.targetCpSD??"",reference_cq_mean:q.refCp??"",reference_cq_sd:q.refCpSD??"",
     delta_cq_mean:q.dctMean??"",delta_cq_sd:q.dctSd??"",delta_cq_se:q.dctSe??"",delta_delta_cq:q.ddct??"",
     ratio:q.normRatio??q.concRatio??"",ratio_min:q.rqMin??"",ratio_max:q.rqMax??"",ratio_sd:q.normRatioSD??q.concRatioSD??"",
     pairing:q.pairingName||"",rule:q.rule||""})));
@@ -5110,7 +5315,16 @@ function qsWorkbook(run,opt){
   const T=EDS.qsTables(run.eds,opt),head=T.header.map(([k,v])=>[k,v]);
   if(opt&&opt.pseudo)head.push(["Sample Names","pseudonymised by the exporting page"]);
   return makeXlsx(T.sheets.map(s=>{
-    const body=s.rows.map(r=>{const a=s.cols.map(c=>r[c]===undefined?null:r[c]);if(s.ragged)while(a.length>3&&a[a.length-1]==null)a.pop();return a;});
+    const body=s.rows.map(r=>{
+      const a=s.cols.map(c=>{
+        const v=r[c];
+        // Preserve the text export's lexical precision; spreadsheet fluorescence cells are numeric.
+        if(s.name==="Amplification Data"&&(c==="Rn"||c==="Delta Rn")&&typeof v==="string"&&v.trim()&&Number.isFinite(Number(v)))return Number(v);
+        return v??null;
+      });
+      if(s.ragged)while(a.length>3&&a[a.length-1]==null)a.pop();
+      return a;
+    });
     return {name:s.name,rows:[...head,[],[],s.cols,...body,...(s.tail||[])]};
   }));
 }
@@ -5877,7 +6091,7 @@ function renderSopEditorBase(){
     ${sopField("Draw the SD limit","graphs.showSdLimit","check")}</div></details>
   <details class="sop-sec"><summary>8 · Control charts</summary>
     <p class="hint">Each control chart is configured on its own page in the Control panel (chart type, baseline runs, specification limits, run rules, alarm action). Those settings are stored in this profile under "controlCharts" and change its SHA-256. Customised charts: ${Object.keys(SOP.controlCharts||{}).length ? esc(Object.keys(SOP.controlCharts).map(k=>(CC_BY_ID[k]||{}).code||k).join(", ")) : "none (defaults)"}.</p>
-    <button class="ghost" type="button" onclick="showTab('panel')">Open the control panel</button></details>
+    <button class="ghost" type="button" id="sop-open-control-panel">Open the control panel</button></details>
   <details class="sop-sec"><summary>Edit the profile as JSON</summary>
     <textarea id="sop-json" style="min-height:220px;font-family:ui-monospace,monospace;font-size:12px"${L?" readonly":""}></textarea>
     ${L?"":`<button class="ghost" id="sop-json-apply" type="button">Apply JSON</button>`}<span id="sop-json-msg" class="hint"></span></details>`;
@@ -6014,6 +6228,7 @@ function sopDownloadBundle(){
   download(baseName()+"_SOP_bundle.zip",makeStoredZip(entries),"application/zip");
 }
 function wireSop(){
+  $("#tab-sop").addEventListener("click",event=>{if(event.target.closest("#sop-open-control-panel"))showTab("panel");});
   const presetSel=$("#sop-preset");
   $("#sop-apply-preset").onclick=()=>{SOP=sopNormalise(SOP_PRESETS[presetSel.value]());sopProfileEdited(true);};
   $("#sop-open").onclick=()=>$("#sop-file").click();
@@ -6948,37 +7163,40 @@ function ccLzss(src,o){
   }
   return Uint8Array.from(out);
 }
-function ccDecodeArz(b64){
-  /* "DARZ" (float64) / "LARZ" (uint32) + a header whose length varies between files (12 or 13 bytes seen), then the values,
-     raw or LZSS-compressed. Every candidate start is tried and the one whose whole array is plausible wins
-     (temperatures −50…200 °C, times never decreasing). A wrong start gives garbage such as 1e+102 °C. */
-  const b=base64ToBytes(b64.trim()),isD=b[0]===0x44,size=isD?8:4;
-  const read=u=>{const dv=new DataView(u.buffer,u.byteOffset,u.byteLength),n=Math.floor(u.length/size),o=new Float64Array(n);
-    for(let k=0;k<n;k++)o[k]=isD?dv.getFloat64(k*size,true):dv.getUint32(k*size,true);return o;};
-  const score=a=>{if(a.length<2)return -1;let ok=0;for(let i=0;i<a.length;i++){const v=a[i];
-    if(isD?(Number.isFinite(v)&&v>-50&&v<200&&Math.abs(v)>1e-6):(i===0||v>=a[i-1]))ok++;}return ok/a.length;};
-  let best=null,bs=-1;
-  for(const off of [13,12,14,11,15,10,16])for(const a of [read(b.subarray(off)),read(ccLzss(b,off))]){
-    const sc=score(a);if(sc>bs+1e-9){bs=sc;best=a;}if(bs>=0.999)return best;}
-  return best||new Float64Array(0);
+function ccDecodeArz(b64,tag){
+  const bytes=base64ToBytes(b64.trim());
+  if(bytes.length<12 || String.fromCharCode(...bytes.subarray(0,4))!==tag)
+    throw Error("Unexpected Roche telemetry array type");
+  const wide=Boolean(bytes[10]&128),start=wide?13:12;
+  const length=wide?bytes[11]*256+bytes[12]:(bytes[10]&63)*256+bytes[11];
+  const end=start+length;
+  if(end!==bytes.length && !(end+1===bytes.length && bytes[end]===0))
+    throw Error("Invalid Roche telemetry payload length");
+  const payload=bytes.subarray(start,end),mode=bytes[8];
+  if(mode!==0 && mode!==2)throw Error("Unsupported Roche telemetry compression");
+  const raw=mode===0?payload:ccLzss(payload,0),width=tag==="DARZ"?8:4;
+  if(raw.length%width)throw Error("Incomplete Roche telemetry value");
+  const view=new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
+  return Array.from({length:raw.length/width},(_,i)=>
+    width===8?view.getFloat64(i*width,true):view.getUint32(i*width,true));
 }
 function ccIxoTemperatureLog(text){
   const blk=(text.match(/name="TemperatureLog"[\s\S]*?<\/obj>/)||[""])[0];
   const t=(blk.match(/name="Times">([^<]+)</)||[])[1],v=(blk.match(/name="Temps">([^<]+)</)||[])[1];
   if(!t||!v)return null;
-  const ms=ccDecodeArz(t),temp=ccDecodeArz(v),n=Math.min(ms.length,temp.length),sec=[],y=[];let bad=0;
-  for(let k=0;k<n;k++){const tt=ms[k]/1000,yy=temp[k];                     // drop any point that is still implausible
-    if(Number.isFinite(yy)&&yy>-50&&yy<200&&(!sec.length||tt>sec[sec.length-1])){sec.push(tt);y.push(yy);}else bad++;}
-  return sec.length>10?{seconds:sec,temp:y,dropped:bad}:null;
+  const ms=ccDecodeArz(t,"LARZ"),temp=ccDecodeArz(v,"DARZ");
+  if(ms.length!==temp.length)throw Error("Roche temperature and timestamp counts differ");
+  if(!ms.length)return null;
+  return {seconds:ms.map(t=>t/1000),temp};
 }
 /* ---- LC: one record per fluorescence reading (time, block temperature, channel,
    integration time, valid flag, lamp reference channel) from the AcquisitionStore ---- */
 async function ccIxoAcquisitions(text){
   const m=text.match(/name="AcquisitionStore"[^>]*>([^<]+)</);if(!m)return [];
   const inner=new TextDecoder().decode(await inflate(base64ToBytes(m[1].trim()),"deflate"));
-  const out=[],re=/name="Time">(\d+)<\/prop>\s*<prop name="Temp">\$?([0-9A-Fa-f.]+)<\/prop>\s*<prop name="Channel">(\d+)<\/prop>\s*<prop name="IntgrTime">(\d+)<\/prop>\s*<prop name="Valid">(\d+)<\/prop>\s*<prop name="RefValue">\$?([0-9A-Fa-f.]+)</g;
+  const out=[],re=/name="Time">(\d+)<\/prop>\s*<prop name="Temp">\$?([0-9A-Fa-f.]+)<\/prop>\s*<prop name="Channel">(\d+)<\/prop>\s*<prop name="IntgrTime">(\d+)<\/prop>\s*<prop name="Valid">(\d+)<\/prop>\s*<prop name="RefValue">\$?([0-9A-Fa-f.]+)<\/prop>(?:\s*<prop name="ScalingFactor">([^<]+)<\/prop>)?/g;
   const dbl=h=>/^[0-9A-Fa-f]{16}$/.test(h)?hexBEToDouble(h):Number(h);
-  let r;while((r=re.exec(inner)))out.push({ms:+r[1],temp:dbl(r[2]),channel:+r[3],intgr:+r[4],valid:r[5]==="1",ref:dbl(r[6])});
+  let r;while((r=re.exec(inner)))out.push({ms:+r[1],temp:dbl(r[2]),channel:+r[3],intgr:+r[4],valid:r[5]==="1",ref:dbl(r[6]),scale:r[7]===undefined?null:dbl(r[7])});
   return out;
 }
 
@@ -7325,11 +7543,13 @@ async function ccExtractOnLoad(run,source){
         cc.thermal=ccThermalSummary(ccThermalSteps(tt,yy,ccSetpoints(run),0.6,3),ccPeakRates(tt,yy,2.5));
         const tr=ccTransitions(tt,yy,ccTransitionPairs(run),0.6);if(tr)cc.thermal.transition=tr;}
     }else if(source&&source.text){
-      cc.log=ccIxoTemperatureLog(source.text);
-      if(cc.log){cc.thermal=ccThermalSummary(ccThermalSteps(cc.log.seconds,cc.log.temp,ccSetpoints(run)),ccPeakRates(cc.log.seconds,cc.log.temp,2));
+      try{cc.log=ccIxoTemperatureLog(source.text);}
+      catch(error){cc.error=error.message;}
+      if(cc.log && cc.log.seconds.length>10 && cc.log.temp.every((v,i)=>Number.isFinite(v) && v>-50 && v<200 && (!i || cc.log.seconds[i]>cc.log.seconds[i-1]))){
+        cc.thermal=ccThermalSummary(ccThermalSteps(cc.log.seconds,cc.log.temp,ccSetpoints(run)),ccPeakRates(cc.log.seconds,cc.log.temp,2));
         const tr=ccTransitions(cc.log.seconds,cc.log.temp,ccTransitionPairs(run),0.5);if(tr)cc.thermal.transition=tr;
         const dt=cc.log.seconds.slice(1).map((v,i)=>(v-cc.log.seconds[i])*1000);cc.templogLate={bad:dt.filter(d=>d>500).length,n:dt.length};
-        cc.log=ccThin(cc.log.seconds,cc.log.temp,1800);}                   // light copy for the trace chart
+      } // The plot thins a display copy. CSV keeps every recorded sample.
       cc.acq=await ccIxoAcquisitions(source.text);
     }
   }catch(e){console.error("control-chart extraction",e);cc.error=e.message;}
@@ -8186,7 +8406,16 @@ function ccHistoryJSON(onlyInstrument){
 function ccHistoryCSV(){
   const rows=ccAllRows().filter(r=>r.instrument===CC_STATE.instrument),cols=new Set();
   const flat=rows.map(r=>{const o={experiment:r.run,date:sopFmtTime(r.date),instrument:r.instrument,operator:pseudoOn()&&r.operator!=="(not recorded)"?"operator-"+sha256Hex(new TextEncoder().encode(r.operator)).slice(0,8):r.operator,firmware:r.firmware,software:r.software,block_cycles:r.block_cycles??""};
-    for(const [k,v] of Object.entries(r.m)){if(v&&typeof v==="object"){for(const [a,b] of Object.entries(v))o[`${k}.${a}`]=b;}else o[k]=v;}
+    // Keep nested QC counts in separate columns, including a recorded count of zero.
+    function putMetric(parts,value){
+      if(value!==null && typeof value==="object"){
+        for(const [key,child] of Object.entries(value))putMetric([...parts,key],child);
+      }else{
+        const column=parts.map(part=>part.replace(/[\\.]/g,"\\$&")).join(".");
+        o[column]=value;
+      }
+    }
+    for(const [key,value] of Object.entries(r.m))putMetric([key],value);
     Object.keys(o).forEach(k=>cols.add(k));return o;});
   return toCSV([...cols].map(k=>({key:k,label:k})),flat);
 }
@@ -9614,9 +9843,10 @@ function dyeChemistryOf(run){
   const names=(run.protocol.channels||[]).map(c=>(c.name||"").toLowerCase()).join(" ");
   const anaNames=run.analyses.map(a=>(a.name||"").toLowerCase()).join(" ");
   const text=names+" "+anaNames+" "+(run.meta.name||"").toLowerCase();
-  if(/sybr|syto|eva\s*green|intercalat/.test(text))return "DNA-binding dye";
+  if(/sybr/.test(text))return "non-saturating DNA binding dye";
+  if(/eva\s*green|syto\s*9\b|lc\s*green/.test(text))return "saturating DNA binding dye";
   if(/hybprobe|fret/.test(text))return "hybridization probe";
-  return "hydrolysis probe";
+  return /taqman|hydrolysis/.test(text)?"hydrolysis probe":"";
 }
 function rdmlSampleType(role){
   return role==="NTC"?"ntc"
@@ -9634,11 +9864,11 @@ function analysisGroups(rows){
   });
   return [...groups.values()];
 }
-function curveAnalysisGroups(run){return analysisGroups((run.wells||[]).filter(w=>w.curve));}
+function curveAnalysisGroups(run){return analysisGroups(ssWells(run).filter(w=>w.curve));}
 
 function makeRDMLXML(run){
   const chemistry=dyeChemistryOf(run);
-  const results=[...(run.wells||[]).filter(w=>w.curve),...(run.tmWells||[]).filter(w=>w.meltCurve&&w.meltCurve.length)];
+  const results=[...ssWells(run).filter(w=>w.curve),...(run.tmWells||[]).filter(w=>ssIncluded(run,w)&&w.meltCurve&&w.meltCurve.length)];
   const targets=uniq(results.map(w=>w.target||"target"));
   const samples=uniq(results.map(w=>w.sample||w.well));
   const roleOf={};results.forEach(w=>{roleOf[w.sample||w.well]=w.role;});
@@ -9649,19 +9879,19 @@ function makeRDMLXML(run){
   x+=`<experimenter id="op"><firstName>${xesc(operatorOf(run)||"operator")}</firstName><lastName>-</lastName></experimenter>\n`;
   /* dyes first: the element order in RDML 1.4 is dye, sample, target, experiment */
   targets.forEach(t=>{
-    x+=`<dye id="${xesc(dyeOf(t))}"><dyeChemistry>${chemistry}</dyeChemistry></dye>\n`;
+    x+=`<dye id="${xesc(dyeOf(t))}">${chemistry?`<dyeChemistry>${chemistry}</dyeChemistry>`:""}</dye>\n`;
   });
   samples.forEach(s=>{
     x+=`<sample id="${xesc(rdmlId("smp",s))}"><type>${rdmlSampleType(roleOf[s])}</type>`
       +`<doubleStranded>true</doubleStranded></sample>\n`;
   });
   targets.forEach(t=>{
-    x+=`<target id="${xesc(rdmlId("tgt",t))}" type="toi"><dyeId id="${xesc(dyeOf(t))}"/></target>\n`;
+    x+=`<target id="${xesc(rdmlId("tgt",t))}"><type>${results.some(w=>w.target===t&&w.targetType==="dtReference")?"ref":"toi"}</type><dyeId id="${xesc(dyeOf(t))}"/></target>\n`;
   });
   x+=`<experiment id="${xesc(rdmlId("exp",run.meta.name||run.file))}">\n`;
   analysisGroups(results).forEach(group=>{
     x+=`<run id="${xesc(rdmlId("run",(run.meta.name||run.file)+"_"+group.key))}">\n`;
-    x+=`<instrument>${xesc(run.meta.InstrumentName||"LightCycler 480")}</instrument>\n`;
+    if(!pseudoOn()&&run.meta.InstrumentName)x+=`<instrument>${xesc(run.meta.InstrumentName)}</instrument>\n`;
     x+=`<pcrFormat><rows>${run.rows}</rows><columns>${run.cols}</columns>`
       +`<rowLabel>ABC</rowLabel><columnLabel>123</columnLabel></pcrFormat>\n`;
     group.wells.forEach(w=>{
@@ -9669,7 +9899,11 @@ function makeRDMLXML(run){
       x+=`<data><tar id="${xesc(rdmlId("tgt",w.target||"target"))}"/>`;
       if(Number.isFinite(w.CpRaw)&&w.CpRaw>0)x+=`<cq>${w.CpRaw}</cq>`;
       if(w.tms&&Number.isFinite(w.tms[0]))x+=`<meltTemp>${w.tms[0]}</meltTemp>`;
-      if(w.curve)w.curve.forEach((v,i)=>{x+=`<adp><cyc>${i+1}</cyc><fluor>${v}</fluor></adp>`;});
+      if(w.curve)w.curve.forEach((v,i)=>{
+        const cycle=w.rdml?.amplification?.[i]?.[0]??i+1;
+        const temperature=w.rdml?.acquisitionTemperatures?.[i]?.[1];
+        x+=`<adp><cyc>${cycle}</cyc>${Number.isFinite(temperature)?`<tmp>${temperature}</tmp>`:''}<fluor>${v}</fluor></adp>`;
+      });
       if(w.meltCurve)w.meltCurve.forEach(p=>{
         x+=`<mdp><tmp>${p.temp}</tmp><fluor>${p.fluor}</fluor></mdp>`;
       });
@@ -9685,16 +9919,30 @@ function makeRDML(run){return makeStoredZip([{name:"rdml_data.xml",data:makeRDML
 /* qpcR wants one wide table per analysis: pcrbatch() stops outright unless the
    first column is named exactly "Cycles". Well labels are prefixed with the
    target so replicate groups can be formed with a simple sub() in R. */
+function qpcrColumn(w){return `${safeName(w.target||"tgt")}_${safeName(w.sample||w.well)}_${w.well}`;}
+function acquiredAmplificationPoints(w){
+  // RDML carries measured cycle coordinates; the other supported curve arrays use ordinal cycles.
+  return w.rdml?.amplification??Array.from(w.curve,(value,i)=>[i+1,value]);
+}
 function makeQpcrWide(run,analysisKey){
   const groups=curveAnalysisGroups(run);
   const group=analysisKey==null?groups[0]:groups.find(g=>g.key===analysisKey);
   const wells=group?group.wells:[];
   if(!wells.length)return "";
-  const n=Math.max(...wells.map(w=>w.curve.length));
-  const names=wells.map(w=>`${safeName(w.target||"tgt")}_${safeName(w.sample||w.well)}_${w.well}`);
-  const lines=["Cycles,"+names.join(",")];
-  for(let i=0;i<n;i++){
-    lines.push([i+1,...wells.map(w=>i<w.curve.length?w.curve[i]:"")].join(","));
+  const traces=wells.map(acquiredAmplificationPoints);
+  const cycles=new Set();
+  for(const trace of traces)for(const [cycle] of trace)cycles.add(cycle);
+  const lines=["Cycles,"+wells.map(qpcrColumn).join(",")];
+  const next=traces.map(()=>0);
+  for(const cycle of [...cycles].sort((a,b)=>a-b)){
+    // Emit every recorded reading, including repeated coordinates within a trace.
+    do{
+      const values=traces.map((trace,col)=>{
+        if(trace[next[col]]?.[0]!==cycle)return "";
+        return trace[next[col]++][1];
+      });
+      lines.push([cycle,...values].join(","));
+    }while(traces.some((trace,col)=>trace[next[col]]?.[0]===cycle));
   }
   return lines.join("\n")+"\n";
 }
@@ -9717,8 +9965,8 @@ function makeBaselineCSV(run){
   run.wells.forEach(w=>{
     if(!w.curve)return;
     const base=Math.min(...w.curve);
-    w.curve.forEach((v,i)=>rows.push({experiment:run.meta.name||run.file,well:w.well,sample:w.sample||"",
-      target:w.target||"",role:w.role||"",cycle:i+1,raw:v,baseline_subtracted:v-base}));
+    acquiredAmplificationPoints(w).forEach(([cycle,v])=>rows.push({experiment:run.meta.name||run.file,well:w.well,sample:w.sample||"",
+      target:w.target||"",role:w.role||"",cycle,raw:v,baseline_subtracted:v-base}));
   });
   return toCSV(cols,rows);
 }
@@ -9729,9 +9977,9 @@ function makeRDES(run,analysisKey){
     "replicate_group","stored_cq","call","cycle","fluorescence"];
   const lines=[head.join("\t")];
   (group?group.wells:[]).forEach(w=>{
-    w.curve.forEach((v,i)=>lines.push([sourceUidOf(run),sourceCRCOf(run),run.meta.name||run.file,w.well,w.sample,w.target,w.analysis,w.channel,
+    acquiredAmplificationPoints(w).forEach(([cycle,v])=>lines.push([sourceUidOf(run),sourceCRCOf(run),run.meta.name||run.file,w.well,w.sample,w.target,w.analysis,w.channel,
       w.filterComb,w.role,w.instrType,Number.isFinite(w.replicateOf)?w.replicateOf+1:"",
-      w.CpRaw??"",w.call,i+1,v].join("\t")));
+      w.CpRaw??"",w.call,cycle,v].join("\t")));
   });
   return lines.join("\n")+"\n";
 }
@@ -12338,7 +12586,7 @@ function rdmlParse(xmlText,fileName,fileBytes){
             targetType:tgt.type==="ref"?"dtReference":"dtTarget"};
 
           /* amplification: order by cycle, do not assume the file is sorted */
-          const adp=rdmlKids(data,"adp").map(a=>[rdmlNum(a,"cyc"),rdmlNum(a,"fluor")])
+          const adp=rdmlKids(data,"adp").map(a=>[rdmlNum(a,"cyc"),rdmlNum(a,"fluor"),rdmlNum(a,"tmp")])
             .filter(([c,f])=>c!==null&&f!==null).sort((a,b)=>a[0]-b[0]);
           const curve=adp.map(([,f])=>f);
           if(curve.length){anyAdp=true;maxCycle=Math.max(maxCycle,adp[adp.length-1][0]);
@@ -12385,7 +12633,7 @@ function rdmlParse(xmlText,fileName,fileBytes){
             CalcConc:"",ConcStatus:"",StandardConc:"",CalcConcUnc:"",
             rdml:{N0:rdmlNum(data,"N0"),ampEff:rdmlNum(data,"ampEff"),ampEffSE:rdmlNum(data,"ampEffSE"),
                   ampEffMet,bgFluor:rdmlNum(data,"bgFluor"),quantFluor:rdmlNum(data,"quantFluor"),
-                  meltTemp:rdmlNum(data,"meltTemp"),excl,note,melt:mdp}
+                  meltTemp:rdmlNum(data,"meltTemp"),excl,note,melt:mdp,amplification:adp.map(([c,f])=>[c,f]),acquisitionTemperatures:adp.some(([, ,t])=>t!==null)?adp.map(([c,,t])=>[c,t]):[]}
           };
           wells.push(w);
           if(mdp.length)tmWells.push({kind:"tm",well:w.well,pos,channel:ch,sample:smp.id,target:tarId,
@@ -15479,7 +15727,10 @@ function zpcrRows(run,kind){
   for(const r of z.reads)for(let c=0;c<r.channels;c++)for(let row=0;row<r.rows;row++)for(let col=0;col<r.cols;col++){const w=ZPCR.zpcrWellStats(r,c,row,col);out.push([run.meta.sourceSHA256,run.file,r.name,r.scanIndex,r.step,r.cycle,c+1,row<z.grid.sampleRows?'sample':'reference',row+1,col+1,w.mean,w.sd,w.min,w.max]);}
  }else{
   out.push(['source_sha256','member','scan_index','step','cycle','timestamp','field','value','interpretation']);
-  for(const r of z.reads){const add=(k,v,t)=>out.push([run.meta.sourceSHA256,r.name,r.scanIndex,r.step,r.cycle,r.dateText,k,v,t]);for(const [k,v]of Object.entries(r.temps))add(k,v.c,(v.kind==='setpoint'?'integer encoded; physical interpretation unresolved':v.kind+' interpretation')+'; degC');r.leds.forEach((v,c)=>add('LEDCURRENT'+(c+1),v,'DAC setting; not calibrated mA'));add('CHANNELMASK',r.channelMaskRaw,'verbatim; uninterpreted');add('ERRORNUMBER',r.errorNumber,'instrument code');for(let c=0;c<r.channels;c++){for(let k=0;k<4;k++)add('DARK.ch'+(c+1)+'.'+['mean','sd','min','max'][k],r.darkData?.[c*4+k]??'','raw detector counts');}}
+  for(const r of z.reads){const add=(k,v,t)=>out.push([run.meta.sourceSHA256,r.name,r.scanIndex,r.step,r.cycle,r.dateText,k,v,t]);for(const [k,v]of Object.entries(r.temps))add(k,v.c,(v.kind==='setpoint'?'integer encoded; physical interpretation unresolved':v.kind+' interpretation')+'; degC');r.leds.forEach((v,c)=>add('LEDCURRENT'+(c+1),v,'DAC setting; not calibrated mA'));add('CHANNELMASK',r.channelMaskRaw,'verbatim; uninterpreted');add('ERRORNUMBER',r.errorNumber,'instrument code');
+   const fields={DELTATIME:r.deltaTime,STEPIDENTIFICATION:r.stepIdentification,SCANMODE:r.scanMode,RETRIEVALTYPE:r.retrievalType,FANSTATE:r.fan.state,LIDSTATE:r.lid.state,LIDFORCE:r.lid.force,LIDPOSITION:r.lid.position,ERRORDESCRIPTION:r.errorDescription};
+   for(const [key,value] of Object.entries(fields))if(r.fieldNames.includes(key))add(key,value,'stored instrument field');
+   for(let c=0;c<r.channels;c++){for(let k=0;k<4;k++)add('DARK.ch'+(c+1)+'.'+['mean','sd','min','max'][k],r.darkData?.[c*4+k]??'','raw detector counts');}}
  }
  return out;
 }
@@ -16003,7 +16254,7 @@ async function decodePcrd(source){
   const temps={};for(const [key,f]of [['BLOCKTEMP','BlockTmp'],['SAMPLETEMP','SamTmp'],['LIDTEMP','LidTmp'],['SHUTTLETEMP','ShtTmp'],['AMBIENTTEMP','AmbTmp']])if(fields[f]!==undefined&&!(channels===2&&f!=='BlockTmp'&&n(f)===0))temps[key]={c:n(f),kind:f==='SamTmp'?'stored sample-temperature field':'stored '+f};
   reads.push({name:'plateRead['+(i+1)+']',scanIndex:i+1,step:n('Step'),cycle:n('Cycle'),rows:nr,cols:nc,channels:ch,tupleWidth:width,wellData:data,darkData:dark,temps,leds:Array.from({length:ch},(_,c)=>channels===2?NaN:n('LedCur'+String(c+1).padStart(2,'0'))),epochMs:pcrdDate(fields.Time),dateText:fields.Time||'',serials:{base:fields.BaseSerNum||'',head:fields.HeadSerNum||'',alpha:fields.AlphaSerNum||''},channelMaskRaw:n('ChMask'),errorNumber:n('ErrNum'),errorDescription:fields.ErrDesc||'',firmware:fields.FWVersions||'',fields,originalData:raw,originalDark:dr});
  }
- const layout=[];for(const layer of ps.querySelectorAll(':scope > dyeLayersList > dyeLayer')){const fluor=layer.querySelector(':scope > fluor'),dye=fluor?.getAttribute('fluorName')||'',position=pcrdNumber(fluor?.getAttribute('channelPosition'));for(const s of layer.querySelectorAll(':scope > wellSamples > wellSample')){const pos=pcrdNumber(s.getAttribute('plateIndex'));if(!Number.isInteger(pos)||pos<0||pos>=sampleCount)throw Error('PCRD plate index out of range');layout.push({position:pos,well:String.fromCharCode(65+Math.floor(pos/cols))+String(pos%cols+1).padStart(2,'0'),sample:s.getAttribute('sampleId')||'',target:s.getAttribute('geneName')||'',role:s.getAttribute('wellSampleType')||'',loaded:s.getAttribute('wellLoadedFluor')==='True',replicate:s.getAttribute('replicateNumber')||'',quantity:s.getAttribute('sampleQuantity')||'',dye,channelPosition:position,source:'plateSetup2/dyeLayersList/dyeLayer/wellSamples/wellSample'});}}
+ const layout=[];for(const layer of ps.querySelectorAll(':scope > dyeLayersList > dyeLayer')){const fluor=layer.querySelector(':scope > fluor'),dye=fluor?.getAttribute('fluorName')||'',position=pcrdNumber(fluor?.getAttribute('channelPosition'));for(const s of layer.querySelectorAll(':scope > wellSamples > wellSample')){const pos=pcrdNumber(s.getAttribute('plateIndex'));if(!Number.isInteger(pos)||pos<0||pos>=sampleCount)throw Error('PCRD plate index out of range');layout.push({position:pos,well:String.fromCharCode(65+Math.floor(pos/cols))+String(pos%cols+1).padStart(2,'0'),sample:s.getAttribute('sampleId')||s.getAttribute('conditionName')||'',sampleId:s.getAttribute('sampleId')||'',conditionName:s.getAttribute('conditionName')||'',target:s.getAttribute('geneName')||'',role:s.getAttribute('wellSampleType')||'',loaded:s.getAttribute('wellLoadedFluor')==='True',replicate:s.getAttribute('replicateNumber')||'',quantity:s.getAttribute('sampleQuantity')||'',dye,channelPosition:position,source:'plateSetup2/dyeLayersList/dyeLayer/wellSamples/wellSample'});}}
  const logs=[...root.querySelectorAll(':scope > log')].map(l=>Object.fromEntries([...l.attributes].map(a=>[a.name,a.value]))),issues=[],base=info.BaseSerialNumber||reads[0].serials.base||'',model=info.BlockDescription||`${sampleCount}-well`,expected=ZPCR.zpcrExpectedReads(protocolText),groups=[];for(const r of reads){let g=groups.at(-1);if(g?.step!==r.step){g={step:r.step,reads:[]};groups.push(g);}g.reads.push(r);}
  if(!base)issues.push('Missing instrument serial');if(reads.some(r=>r.serials.base&&r.serials.base!==base))issues.push('Acquisition base serial conflicts with RunInfo');if(!logs.some(l=>/run completed normally/i.test(l.msg||'')))issues.push('No explicit normal-completion log');if(!expected.supported)issues.push('Protocol count not verified: '+expected.reason);else if(expected.total!==reads.length||expected.groups.length!==groups.length||groups.some((g,i)=>g.reads.length!==expected.groups[i]?.count))issues.push('Acquisition counts differ from protocol');if(reads.some(r=>r.errorNumber!==0))issues.push('Acquisition error code recorded');if(groups.some(g=>g.reads.some((r,i)=>r.cycle!==i+1)))issues.push('Acquisition cycle sequence unresolved');
  const acquisitionSHA256=await sourceSha256(new TextEncoder().encode(JSON.stringify([rows,cols,channels,reads.map(r=>[r.step,r.cycle,r.originalData,r.originalDark])]))),header=root.querySelector(':scope > header'),sourceSHA256=await sourceSha256(source.bytes),pcrd={container:payload.container,grid:{sampleRows:rows,cols,sampleCount,referenceRows,channels},tupleWidth,reads,layout,runInfo:info,protocolText,protocolSHA256,acquisitionSHA256,logs,issues,completionSupported:issues.length===0,documentHeader:header?Object.fromEntries([...header.attributes].map(a=>[a.name,a.value])):{},calibrationRecords:rd.querySelectorAll('calibrationCollection CalibrationData').length,analysisSettings:root.querySelector(':scope > dataAnalysisParameters')?.outerHTML||''};
@@ -16043,7 +16294,7 @@ function pcrdCSV(rows){return toCSV(uniq(rows.flatMap(Object.keys)).map(k=>({key
 MISSY_HOOKS.use("selDataItems","core/biorad/pcrd_views.js:61",61, next => function(){return next().concat([{id:'data:pcrd_sources',kind:'data',group:'PCRD · Provenance',title:'PCRD source files and verification',ready:()=>RUNS.some(r=>r.pcrd||r.pcrdLocked),note:(pcrdRuns().length?PCRD_SOURCE_NOTICE:'Encrypted PCRD source inventory only. Instrument identity, plate geometry, raw data and QC verdict are unavailable. Source SHA-256 fingerprints the uploaded bytes; it does not certify vendor authenticity. Payload CRC is unverified. Research Use Only.')+'\n'+pcrdSourceRows().map(r=>r.file+'\nSource SHA-256: '+r.source_sha256+'\nAcquisition SHA-256: '+r.acquisition_sha256+'\nProtocol SHA-256: '+r.protocol_sha256).join('\n'),rows:()=>pcrdSourceRows().map(r=>({file:r.file,SN:r.instrument_sn,wells:r.physical_wells,reads:r.reads,status:r.status})),text:()=>pcrdCSV(pcrdSourceRows()),file:'pcrd_sources.csv'},{id:'data:pcrd_endpoints',kind:'data',group:'PCRD · Tables',title:'PCRD endpoint values and stored sample layout',ready:()=>!!pcrdRuns().length,note:'Last '+ZPCR_ENDPOINT_N+' stored reads per acquisition group; includes all physical wells, no vendor endpoint equivalence.',rows:pcrdEndpointRows,text:()=>pcrdCSV(pcrdEndpointRows()),file:'pcrd_endpoints.csv'}]);});
 MISSY_HOOKS.use("selSelected","core/biorad/pcrd_views.js:62",62, next => function(){const a=next();if(a.some(x=>x.id.startsWith('img:pcrd_'))&&!a.some(x=>x.id==='data:pcrd_sources'))a.push(selItem('data:pcrd_sources'));return a;});
 function pcrdRawRows(r){const p=r.pcrd,out=[];for(const read of p.reads)for(let c=0;c<p.grid.channels;c++)for(let row=0;row<read.rows;row++)for(let col=0;col<read.cols;col++){const v=k=>Number.isFinite(pcrdCell(read,c,row,col,k))?pcrdCell(read,c,row,col,k):'';out.push({file:r.file,source_sha256:r.meta.sourceSHA256,read:read.scanIndex,acquisition_group:read.step,cycle:read.cycle,channel:c+1,position_type:row<p.grid.sampleRows?'sample':'reference',row:row+1,column:col+1,mean:v(0),sd:v(1),min:v(2),max:v(3)});}return out;}
-MISSY_HOOKS.use("exportCatalogue","core/biorad/pcrd_views.js:63",63, next => function(){const a=next();for(const r of pcrdRuns()){a.push({id:'pcrd_raw_'+r.meta.sourceSHA256,group:'PCRD stored acquisitions',title:'PCRD stored sample/reference readings · '+r.file,desc:'Original stored values; absent SD/min/max are empty. Full source SHA-256 retained.',ready:()=>true,ext:'csv',run:()=>download(r.file+'.stored.csv',pcrdCSV(pcrdRawRows(r)),'text/csv')},{id:'pcrd_meta_'+r.meta.sourceSHA256,group:'PCRD provenance',title:'PCRD metadata and layout · '+r.file,desc:'Stored layout, run information, logs and analysis settings. No inferred Cq or acceptance verdict.',ready:()=>true,ext:'json',run:()=>download(r.file+'.metadata.json',JSON.stringify({source:r.meta,container:r.pcrd.container,grid:r.pcrd.grid,tupleWidth:r.pcrd.tupleWidth,protocol:r.pcrd.protocolText,layout:r.pcrd.layout,logs:r.pcrd.logs,analysisSettings:r.pcrd.analysisSettings,issues:r.pcrd.issues},null,2),'application/json')});}return a;});
+MISSY_HOOKS.use("exportCatalogue","core/biorad/pcrd_views.js:63",63, next => function(){const a=next();for(const r of pcrdRuns()){a.push({id:'pcrd_raw_'+r.meta.sourceSHA256,group:'PCRD stored acquisitions',title:'PCRD stored sample/reference readings · '+r.file,desc:'Original stored values; absent SD/min/max are empty. Full source SHA-256 retained.',ready:()=>true,ext:'csv',run:()=>download(r.file+'.stored.csv',pcrdCSV(pcrdRawRows(r)),'text/csv')},{id:'pcrd_meta_'+r.meta.sourceSHA256,group:'PCRD provenance',title:'PCRD metadata and layout · '+r.file,desc:'Stored layout, run information, logs and analysis settings. No inferred Cq or acceptance verdict.',ready:()=>true,ext:'json',run:()=>download(r.file+'.metadata.json',JSON.stringify({source:r.meta,container:r.pcrd.container,grid:r.pcrd.grid,tupleWidth:r.pcrd.tupleWidth,protocol:r.pcrd.protocolText,layout:r.pcrd.layout,logs:r.pcrd.logs,runInfo:r.pcrd.runInfo,acquisitions:r.pcrd.reads.map(read=>({header:read.fields,dark:Array.from(read.originalDark)})),analysisSettings:r.pcrd.analysisSettings,issues:r.pcrd.issues},null,2),'application/json')});}return a;});
 MISSY_HOOKS.use("zpcrSetEndpointN","core/biorad/pcrd_views.js:64",64, next => function(n){next(n);PCRD_ITEMS_CACHE.key='';pcrdSync();if(MG.open){mgRefresh();mgRender();}});
 MISSY_HOOKS.use("mgRender","core/biorad/pcrd_views.js:65",65, next => function(){next();const item=mgItem(),id=item?.graphId;if(!id?.startsWith('pcrd_'))return;const input=document.querySelector('#console-selectors input'),button=document.querySelector('#console-selectors button'),context=document.querySelector('#console-selectors select[data-console-field="context"]');if(input&&button){input.disabled=button.disabled=false;input.value=ZPCR_ENDPOINT_N;button.onclick=()=>{try{zpcrSetEndpointN(input.value);}catch(e){input.setCustomValidity(e.message);input.reportValidity();}};}const current=pcrdItems().find(x=>x.id==='img:'+id);if(context&&current){context.replaceChildren();for(const x of pcrdItems().filter(x=>x.pcrdMetric===current.pcrdMetric)){const o=new Option(x.title,x.id);context.add(o);}context.disabled=false;context.value=current.id;context.onchange=()=>unifiedBrowse(context.value);}});
 MISSY_HOOKS.use("astRender","core/biorad/pcrd_views.js:66",66, next => function(){next();if(pcrdRuns().length){const input=document.querySelector('#assisted-endpoint input'),button=document.querySelector('#assisted-endpoint button');if(input&&button){input.disabled=button.disabled=false;input.value=ZPCR_ENDPOINT_N;button.onclick=()=>{try{zpcrSetEndpointN(input.value);astRender();}catch(e){input.setCustomValidity(e.message);input.reportValidity();}};}}});
@@ -17700,7 +17951,8 @@ const MISSY_CONSOLE_VOICE=(()=>{
  const words=['zero','one','two','three','four','five','six','seven','eight','nine','ten','eleven','twelve','thirteen','fourteen','fifteen'];
  const t=(en,zh)=>UI_LANG==='zh'?zh:en;
  let panel,status,runtimeStatus,durationInput,startButton,setupButton,stopButton,recognizer=null,listening=false,busy=false,generation=0,seen=new Set(),lastAt=0,listenTimer=null,confirmButton,level,micStream=null,meterContext=null,meterSource=null,meterTimer=null,appliedMs=600000;
- let capability='checking',capabilityNote;
+ const headlessSpeechUnavailable=/HeadlessChrome\//.test(navigator.userAgent);
+ let capability=headlessSpeechUnavailable?'unsupported':'unchecked',capabilityNote;
  const capabilityText=()=>({checking:['Checking offline voice support…','正在检查离线语音支持…'],unsupported:['Offline voice is not supported by this browser. Desktop view and keyboard language packs do not enable it. Use keyboard or mouse.','此浏览器不支持离线语音。桌面视图及键盘语言包无法启用此功能，请使用键盘或鼠标。'],unavailable:['This browser cannot provide the English offline recognition pack on this device. Use keyboard or mouse.','此浏览器无法为本设备提供英语离线识别语言包，请使用键盘或鼠标。'],failed:['Could not check offline voice support. Reload and retry; keyboard and mouse remain available.','无法检查离线语音支持。请重新加载后重试；键盘和鼠标仍可使用。'],blocked:['The browser blocked the offline voice capability check. Check browser or organisation permissions; keyboard and mouse remain available.','浏览器阻止了离线语音能力检查。请检查浏览器或机构权限；键盘和鼠标仍可使用。'],available:['English offline recognition pack is ready. Microphone permission is still required.','英语离线识别语言包已就绪，仍需麦克风权限。'],downloadable:['Offline voice supported. Install the English pack once in this browser.','支持离线语音。仅需在此浏览器安装一次英语语言包。'],downloading:['The browser is downloading the English offline recognition pack.','浏览器正在下载英语离线识别语言包。']})[capability]||['Offline voice unavailable','离线语音不可用'];
  async function probe(){let state;try{const {C}=localAPI();state=await C.available({langs:['en-US'],processLocally:true});if(['downloadable','downloading'].includes(state)&&typeof C.install!=='function')state='unsupported';if(!['available','downloadable','downloading','unavailable','unsupported'].includes(state))state='unavailable';}catch(e){state=e.message==='local-unavailable'?'unsupported':['NotAllowedError','SecurityError'].includes(e.name)?'blocked':'failed';}capability=state;controls();return state;}
  const durationKey='missy_voice_ms_v1';
@@ -17967,7 +18219,7 @@ const MISSY_CONSOLE_VOICE=(()=>{
  }
  function ask(text){if(/^\s*(?:computer|missy)[\s,.!?。！？]*$/i.test(String(text)))return null;if(questionDialog)questionDialog.querySelector('input').value=String(text).slice(0,400);const intent=interpret(text);if(intent===null){if(/\b(?:computer|missy)\b/i.test(text)){window.MISSY_COMPUTER_SOUND?.acknowledge?.();return answer('q:unknown');}return null;}window.MISSY_COMPUTER_SOUND?.acknowledge?.();return executeVoiceIntent(intent);}
  function mountQuestions(){questionDialog=document.createElement('dialog');questionDialog.id='missy-question-dialog';questionDialog.setAttribute('data-i18n-skip','');questionDialog.setAttribute('aria-labelledby','missy-question-title');questionDialog.style.cssText='max-width:650px;width:80vw;background:#000;color:#cc99cc;border:2px solid #cc99cc;border-radius:20px;padding:20px';questionDialog.innerHTML='<h2 id="missy-question-title" style="color:#ff9900">MISSY</h2><form><input id="missy-question-input" maxlength="400" style="width:95%" aria-label="Question / 问题" placeholder="Computer, where am I?"><button type="submit">Ask / 提问</button><button type="button" id="missy-question-voice">🎙</button><button type="button" id="missy-question-close">Close / 关闭</button></form><p id="missy-question-answer" role="status" aria-live="polite"></p><p id="missy-question-audio"></p>';document.body.append(questionDialog);const form=questionDialog.querySelector('form');form.style.cssText='display:flex;flex-wrap:wrap;gap:8px';const input=form.querySelector('input');input.style.cssText='width:100%;box-sizing:border-box;background:#110b18;color:#e7d5ef;border:1px solid #cc99cc;border-radius:14px;padding:8px 12px;font:inherit';for(const button of form.querySelectorAll('button'))button.style.cssText='border:0;border-radius:18px;padding:7px 16px;background:#cc99cc;color:#000;font:inherit;cursor:pointer';form.querySelector('[type=submit]').style.background='#ff9900';questionOutput=questionDialog.querySelector('#missy-question-answer');questionAudio=questionDialog.querySelector('#missy-question-audio');questionDialog.querySelector('form').onsubmit=e=>{e.preventDefault();const result=ask(questionDialog.querySelector('input').value);if(result===null)questionOutput.textContent=t('Start with Computer or Missy.','请以 Computer 或 Missy 开头。');};questionDialog.querySelector('#missy-question-voice').setAttribute('aria-label','Start or stop offline voice / 启停离线语音');questionDialog.querySelector('#missy-question-close').onclick=()=>questionDialog.close();questionDialog.querySelector('#missy-question-voice').onclick=()=>listening?stop():start();document.addEventListener('missy-speech-error',()=>{if(questionAudio)questionAudio.textContent=t('Speech unavailable. The answer is displayed.','语音不可用，回答已显示。');if(questionDialog&&!questionDialog.open&&!document.querySelector('dialog[open]'))questionDialog.showModal();});questionDialog.addEventListener('keydown',e=>e.stopPropagation());for(const host of [document.querySelector('#statusbar .sb-right'),document.getElementById('mg-statusbar')]){if(!host)continue;const b=document.createElement('button');b.type='button';b.textContent='?';b.setAttribute('aria-label','Ask MISSY / 询问 MISSY');b.onclick=()=>{questionDialog.showModal();questionDialog.querySelector('input').focus();};host.append(b);}controls();}
- function localAPI(){const C=window.SpeechRecognition||window.webkitSpeechRecognition;if(!C||typeof C.available!=='function')throw Error('local-unavailable');const r=new C();if(!('processLocally'in r))throw Error('local-unavailable');r.processLocally=true;if(r.processLocally!==true)throw Error('local-unavailable');return {C,r};}
+ function localAPI(){if(headlessSpeechUnavailable)throw Error('local-unavailable');const C=window.SpeechRecognition||window.webkitSpeechRecognition;if(!C||typeof C.available!=='function')throw Error('local-unavailable');const r=new C();if(!('processLocally'in r))throw Error('local-unavailable');r.processLocally=true;if(r.processLocally!==true)throw Error('local-unavailable');return {C,r};}
  function controls(){questionDialog?.querySelector('#missy-question-voice')?.setAttribute('aria-pressed',String(listening));const disabled=['checking','unsupported','unavailable','blocked','failed'].includes(capability);const qv=questionDialog?.querySelector('#missy-question-voice');if(qv){qv.disabled=disabled||busy;qv.textContent=listening?'■':'🎙';qv.style.opacity=disabled||busy?'.45':'1';qv.title=disabled?t('Offline voice unavailable','离线语音不可用'):t('Start or stop offline voice','启停离线语音');}if(capabilityNote){capabilityNote.textContent=t(...capabilityText());capabilityNote.dataset.state=capability;}if(startButton)startButton.disabled=disabled||busy||listening;if(setupButton)setupButton.disabled=disabled||busy||listening;if(stopButton)stopButton.disabled=!busy&&!listening;if(durationInput)durationInput.disabled=busy||listening;if(confirmButton)confirmButton.disabled=busy||listening||milliseconds()===null||milliseconds()===appliedMs;}
  function stop(){pendingConfirmation=null;window.MISSY_COMPUTER_SOUND?.interrupt?.();clearListenTimer();generation++;busy=false;listening=false;const old=recognizer;recognizer=null;if(old){old.onend=null;old.onerror=null;old.onresult=null;try{old.abort();}catch{}}closeMicrophone();controls();say('Off','已关闭');}
  async function setup(){if(busy||listening)return;busy=true;controls();const token=++generation,began=performance.now();let result='failed';const progress=stage=>document.dispatchEvent(new CustomEvent('missy-voice-pack-progress',{detail:{stage,elapsedMs:performance.now()-began,language:'en-US',localOnly:true}}));progress('checking');try{const {C}=localAPI();const state=await C.available({langs:['en-US'],processLocally:true});if(token!==generation)return;if(state==='available'){result='already-installed';say('Ready','就绪');return;}if(!['downloadable','downloading'].includes(state)||typeof C.install!=='function'){result='unavailable';say('English pack unavailable','英语语言包不可用',true);return;}progress('installing');say('Downloading…','正在下载…');const ok=await C.install({langs:['en-US'],processLocally:true});if(token!==generation)return;result=ok?'installed':'failed';say(ok?'Ready':'Download failed',ok?'就绪':'下载失败',!ok);}catch{result='unsupported';say('Offline voice unavailable','离线语音不可用',true);}finally{progress(token===generation?result:'cancelled');if(token===generation){busy=false;await probe();}}}
@@ -17998,7 +18250,8 @@ const MISSY_CONSOLE_VOICE=(()=>{
   startButton=document.createElement('button');startButton.type='button';startButton.onclick=start;stopButton=document.createElement('button');stopButton.type='button';stopButton.onclick=stop;
   runtimeStatus=document.createElement('span');runtimeStatus.setAttribute('role','status');runtimeStatus.setAttribute('aria-live','polite');level=document.createElement('span');level.id='missy-voice-level';level.setAttribute('role','meter');level.setAttribute('aria-valuemin','0');level.setAttribute('aria-valuemax','100');level.setAttribute('aria-valuenow','0');level.append(document.createElement('i'));controlsBox.append(startButton,stopButton,level,runtimeStatus);host.append(controlsBox);
   const labels=()=>{summary.textContent='🎙';summary.setAttribute('aria-label',t('English voice setup','英语语音设置'));summary.title=t('English voice setup','英语语音设置');setupButton.textContent='↓ English';setupButton.setAttribute('aria-label',t('Setup English (one-time download)','设置英语（首次下载）'));setupButton.title=t('Setup English (one-time download)','设置英语（首次下载）');durationText.textContent=t('min','分钟');durationInput.setAttribute('aria-label',t('Listening time (minutes)','聆听时间（分钟）'));confirmButton.setAttribute('aria-label',t('Confirm listening time','确认聆听时间'));confirmButton.title=t('Confirm listening time','确认聆听时间');startButton.textContent='▶';stopButton.textContent='■';startButton.setAttribute('aria-label',t('Start voice','启动语音'));stopButton.setAttribute('aria-label',t('Stop voice','停止语音'));startButton.title=t('Start voice','启动语音');stopButton.title=t('Stop voice','停止语音');level.setAttribute('aria-label',t('Microphone level','麦克风电平'));};
-  labels();controls();say('Off','已关闭');void probe();
+  labels();controls();say('Off','已关闭');
+  panel.addEventListener('toggle',()=>{if(panel.open&&capability==='unchecked'){capability='checking';controls();void probe();}});
   mountQuestions();
   document.addEventListener('click',e=>{if(e.target.closest?.('#missy-red-alert')){pendingAlertDrill=drillMode;setTimeout(()=>{pendingAlertDrill=null;},0);shipRecord('manual-alert-button',window.MISSY_COMPUTER_SOUND?.alerting?'stop requested':'start requested');}},true);
   shipLabels();let lastManualState=!!window.MISSY_COMPUTER_SOUND?.alerting;const manualAlert=document.getElementById('missy-red-alert');if(manualAlert)new MutationObserver(()=>{const state=!!window.MISSY_COMPUTER_SOUND?.alerting;if(state!==lastManualState){lastManualState=state;shipRecord('manual-alert-state',state?'active':'stopped',pendingAlertDrill===null?drillMode:pendingAlertDrill);pendingAlertDrill=null;}shipLabels();}).observe(manualAlert,{attributes:true,attributeFilter:['aria-pressed']});
